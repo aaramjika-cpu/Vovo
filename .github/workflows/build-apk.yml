@@ -1,0 +1,342 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  APP_NAME: "Paytm"
+  APP_ID: "com.eduslide.app"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y imagemagick
+
+      - name: Prepare web & assets
+        run: |
+          mkdir -p www
+          HTML_FILE=""
+          [ -f "index.html" ] && HTML_FILE="index.html"
+          if [ -z "$HTML_FILE" ]; then
+            HTML_FILE=$(find . -maxdepth 1 -iname "*.html" | head -n 1)
+          fi
+          [ -n "$HTML_FILE" ] || { echo "No HTML file found"; exit 1; }
+          cp "$HTML_FILE" www/index.html
+
+          ICON_FILE=$(find . -maxdepth 1 \( -iname "icon.png" -o -iname "icon.jpg" -o -iname "icon.jpeg" -o -iname "icon.webp" \) | head -n 1)
+          SPLASH_FILE=$(find . -maxdepth 1 \( -iname "splash.png" -o -iname "splash.jpg" -o -iname "splash.jpeg" -o -iname "splash.webp" \) | head -n 1)
+          if [ -z "$ICON_FILE" ]; then
+            ICON_FILE=$(find . -maxdepth 1 \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.webp" \) | sort | head -n 1)
+          fi
+          if [ -z "$SPLASH_FILE" ]; then
+            SPLASH_FILE=$(find . -maxdepth 1 \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.webp" \) | sort | sed -n '2p')
+          fi
+
+          SPLASH_BG="#ffffff"
+          LIGHT_BAR="true"
+          SPLASH_SCALE="FIT_CENTER"
+          if [ -n "$SPLASH_FILE" ]; then
+            node -e 'const fs=require("fs");let h=fs.readFileSync("www/index.html","utf8");if(!h.includes("name=\"apk-splash\"")){h=h.replace("<head>","<head>\n<meta name=\"apk-splash\" content=\"native\">")}fs.writeFileSync("www/index.html",h)'
+            PX=$(convert "$SPLASH_FILE" -auto-orient -colorspace sRGB -background white -alpha remove -format "%[fx:int(255*p{0,0}.r)] %[fx:int(255*p{0,0}.g)] %[fx:int(255*p{0,0}.b)]" info: 2>/dev/null || echo "255 255 255")
+            read -r R G B <<< "$PX"
+            SPLASH_BG=$(printf "#%02x%02x%02x" "${R:-255}" "${G:-255}" "${B:-255}")
+            LUM=$(( (R*299 + G*587 + B*114) / 1000 ))
+            [ "$LUM" -lt 140 ] && LIGHT_BAR="false"
+            WH=$(identify -format "%w %h" "$SPLASH_FILE" 2>/dev/null || echo "1080 1920")
+            read -r SW SH <<< "$WH"
+            if [ "${SH:-0}" -gt "${SW:-1}" ]; then
+              SPLASH_SCALE="CENTER_CROP"
+            fi
+          fi
+
+          echo "ICON_FILE=$ICON_FILE" >> $GITHUB_ENV
+          echo "SPLASH_FILE=$SPLASH_FILE" >> $GITHUB_ENV
+          echo "SPLASH_BG=$SPLASH_BG" >> $GITHUB_ENV
+          echo "LIGHT_BAR=$LIGHT_BAR" >> $GITHUB_ENV
+          echo "SPLASH_SCALE=$SPLASH_SCALE" >> $GITHUB_ENV
+
+      - name: Setup Capacitor Android
+        run: |
+          npm init -y
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/status-bar@6 @capacitor/app@6 @capacitor/splash-screen@6
+          node -e '
+            const fs=require("fs");
+            fs.writeFileSync("capacitor.config.json", JSON.stringify({
+              appId: process.env.APP_ID || "com.eduslide.app",
+              appName: process.env.APP_NAME || "My App",
+              webDir: "www",
+              plugins: { SplashScreen: { launchShowDuration: 0, launchAutoHide: true } }
+            }, null, 2));
+          '
+          npx cap add android
+
+      - name: Configure icons, name & 1:1 splash
+        run: |
+          RES="android/app/src/main/res"
+          rm -rf "$RES/mipmap-anydpi-v26"
+          if [ -n "$ICON_FILE" ]; then
+            for pair in "mdpi:48" "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
+              d="${pair%%:*}"; s="${pair##*:}"
+              mkdir -p "$RES/mipmap-$d"
+              convert "$ICON_FILE" -auto-orient -resize "${s}x${s}" -gravity center -background none -extent "${s}x${s}" "$RES/mipmap-$d/ic_launcher.png"
+              cp "$RES/mipmap-$d/ic_launcher.png" "$RES/mipmap-$d/ic_launcher_round.png"
+            done
+          fi
+
+          find "$RES" -name "splash.png" -delete
+          mkdir -p "$RES/drawable" "$RES/drawable-nodpi" "$RES/values" "$RES/values-v28" "$RES/values-v31" "$RES/values-v33"
+
+          node -e '
+            const fs=require("fs");
+            const esc=s=>String(s||"My App").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"\\\"").replace(/\x27/g,"\\\x27");
+            const n=esc(process.env.APP_NAME);
+            const id=esc(process.env.APP_ID||"com.eduslide.app");
+            fs.writeFileSync("android/app/src/main/res/values/strings.xml",
+              `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">${n}</string>\n    <string name="title_activity_main">${n}</string>\n    <string name="package_name">${id}</string>\n    <string name="custom_url_scheme">${id}</string>\n</resources>\n`);
+          '
+
+          cat > "$RES/values/colors.xml" << EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="colorPrimary">#3F51B5</color>
+              <color name="colorPrimaryDark">#000000</color>
+              <color name="colorAccent">#FF4081</color>
+              <color name="splash_bg">$SPLASH_BG</color>
+          </resources>
+          EOF
+
+          if [ -n "$SPLASH_FILE" ]; then
+            if [ "$SPLASH_SCALE" = "CENTER_CROP" ]; then
+              convert "$SPLASH_FILE" -auto-orient -colorspace sRGB -resize "1080x2400^" -gravity center -background "$SPLASH_BG" -extent "1080x2400" "$RES/drawable-nodpi/splash_screen.png"
+            else
+              convert "$SPLASH_FILE" -auto-orient -colorspace sRGB -resize "1080x2400" -gravity center -background "$SPLASH_BG" -extent "1080x2400" "$RES/drawable-nodpi/splash_screen.png"
+            fi
+            convert "$RES/drawable-nodpi/splash_screen.png" -gravity center -crop "794x794+0+0" +repage -fuzz 8% -fill none -draw "color 0,0 floodfill" -resize "512x512" "$RES/drawable-nodpi/splash_icon.png" || cp "$RES/mipmap-xxxhdpi/ic_launcher.png" "$RES/drawable-nodpi/splash_icon.png"
+
+            cat > "$RES/drawable/splash_layer.xml" << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:drawable="@color/splash_bg" />
+              <item>
+                  <bitmap
+                      android:gravity="center"
+                      android:src="@drawable/splash_screen" />
+              </item>
+          </layer-list>
+          EOF
+            WIN_BG="@drawable/splash_layer"
+          else
+            WIN_BG="@color/splash_bg"
+          fi
+
+          cat > "$RES/values/styles.xml" << EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="colorPrimary">@color/colorPrimary</item>
+                  <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+                  <item name="colorAccent">@color/colorAccent</item>
+              </style>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">$WIN_BG</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+              </style>
+              <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar" />
+              <style name="AppTheme.Splash" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:windowBackground">$WIN_BG</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > "$RES/values-v28/styles.xml" << EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">$WIN_BG</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+              </style>
+              <style name="AppTheme.Splash" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:windowBackground">$WIN_BG</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > "$RES/values-v31/styles.xml" << EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.Splash" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:windowBackground">$WIN_BG</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+                  <item name="android:windowSplashScreenBackground">@color/splash_bg</item>
+                  $([ -n "$SPLASH_FILE" ] && echo '<item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>')
+              </style>
+          </resources>
+          EOF
+
+          cat > "$RES/values-v33/styles.xml" << EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.Splash" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:windowBackground">$WIN_BG</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+                  <item name="android:windowSplashScreenBackground">@color/splash_bg</item>
+                  $([ -n "$SPLASH_FILE" ] && echo '<item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>')
+                  $([ -n "$SPLASH_FILE" ] && echo '<item name="android:windowSplashScreenBehavior">icon_preferred</item>')
+              </style>
+          </resources>
+          EOF
+
+          PKG=$(node -e 'const fs=require("fs");const g=fs.readFileSync("android/app/build.gradle","utf8");const m=g.match(/(?:namespace|applicationId)\s+["'"'"']([^"'"'"']+)["'"'"']/);console.log(m?m[1]:"com.eduslide.app")')
+          JDIR="android/app/src/main/java/${PKG//.//}"
+          mkdir -p "$JDIR"
+          HAS_SPLASH=$([ -n "$SPLASH_FILE" ] && echo "true" || echo "false")
+
+          cat > "$JDIR/SplashActivity.java" << EOF
+          package $PKG;
+
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.ViewGroup;
+          import android.widget.ImageView;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+
+          public class SplashActivity extends AppCompatActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      getSplashScreen().setOnExitAnimationListener(view -> view.remove());
+                  }
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                  getWindow().setStatusBarColor(Color.TRANSPARENT);
+                  getWindow().setNavigationBarColor(Color.TRANSPARENT);
+                  WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  ctrl.setAppearanceLightStatusBars($LIGHT_BAR);
+                  ctrl.setAppearanceLightNavigationBars($LIGHT_BAR);
+
+                  ImageView iv = new ImageView(this);
+                  iv.setBackgroundColor(Color.parseColor("$SPLASH_BG"));
+                  if ($HAS_SPLASH) {
+                      int id = getResources().getIdentifier("splash_screen", "drawable", getPackageName());
+                      if (id != 0) {
+                          iv.setImageResource(id);
+                          iv.setScaleType(ImageView.ScaleType.$SPLASH_SCALE);
+                      }
+                  }
+                  setContentView(iv, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      startActivity(new Intent(SplashActivity.this, MainActivity.class));
+                      overridePendingTransition(0, 0);
+                      finish();
+                  }, $HAS_SPLASH ? 1500 : 100);
+              }
+          }
+          EOF
+
+          cat > "$JDIR/MainActivity.java" << EOF
+          package $PKG;
+
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.ViewGroup;
+          import android.widget.ImageView;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                  getWindow().setStatusBarColor(Color.TRANSPARENT);
+                  getWindow().setNavigationBarColor(Color.TRANSPARENT);
+                  WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  ctrl.setAppearanceLightStatusBars($LIGHT_BAR);
+                  ctrl.setAppearanceLightNavigationBars($LIGHT_BAR);
+
+                  if ($HAS_SPLASH) {
+                      int id = getResources().getIdentifier("splash_screen", "drawable", getPackageName());
+                      if (id != 0) {
+                          ImageView iv = new ImageView(this);
+                          iv.setBackgroundColor(Color.parseColor("$SPLASH_BG"));
+                          iv.setImageResource(id);
+                          iv.setScaleType(ImageView.ScaleType.$SPLASH_SCALE);
+                          ((ViewGroup) getWindow().getDecorView()).addView(iv, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                          new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                              iv.animate().alpha(0f).setDuration(140).withEndAction(() -> {
+                                  if (iv.getParent() instanceof ViewGroup) ((ViewGroup) iv.getParent()).removeView(iv);
+                              }).start();
+                          }, 300);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          node -e '
+            const fs=require("fs");
+            const p="android/app/src/main/AndroidManifest.xml";
+            let m=fs.readFileSync(p,"utf8");
+            m=m.replace(/<intent-filter>[\s\S]*?android\.intent\.category\.LAUNCHER[\s\S]*?<\/intent-filter>/,"");
+            const sa=`<activity android:name=".SplashActivity" android:exported="true" android:theme="@style/AppTheme.Splash" android:screenOrientation="portrait"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>`;
+            m=m.replace("</application>", sa + "\n    </application>");
+            fs.writeFileSync(p,m);
+          '
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: android/app/build/outputs/apk/debug/*.apk
